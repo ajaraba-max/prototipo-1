@@ -356,9 +356,15 @@
               baseDelDia: Number(p.base_del_dia), margen: Number(p.margen),
               valorCarga: Number(p.valor_carga), valorKilo: Number(p.valor_kilo),
               usuario: p.usuario, tipo: p.tipo, motivo: p.motivo,
-              precioTrilladoraReferenciaAjuste: p.precio_trilladora_referencia_ajuste !== null ? Number(p.precio_trilladora_referencia_ajuste) : null
+              precioTrilladoraReferenciaAjuste: p.precio_trilladora_referencia_ajuste != null ? Number(p.precio_trilladora_referencia_ajuste) : null,
+              timestamp: p.created_at ? new Date(p.created_at).getTime() : null
             }));
-            state.precioBaseVigente = { ...state.historialPreciosBase[state.historialPreciosBase.length - 1] };
+            // 3.9: la jornada del precio vigente empieza con la última fijación de cierre
+            const ultimaFijacion = state.historialPreciosBase.filter(h => h.tipo === 'Fijación de cierre').pop();
+            state.precioBaseVigente = {
+              ...state.historialPreciosBase[state.historialPreciosBase.length - 1],
+              timestampFijacion: ultimaFijacion ? ultimaFijacion.timestamp : null
+            };
           }
           if (Array.isArray(trills)) {
             state.preciosTrilladoraJornada = trills.map(t => ({
@@ -509,6 +515,9 @@
           historialPreciosBase: [
             {
               id: 'PB-1',
+              baseDiaId: 'BASE-1',
+              fechaCierreOrigen: yesterday,
+              trilladora: 'Trilladora del Oriente',
               fecha: yesterday,
               hora: '15:25',
               baseDelDia: 2100000,
@@ -644,8 +653,7 @@
               registradoPor: 'Maritza Hernández'
             }
           ],
-          selectedCargaId: 'CAR-1003',
-          transporteConsultaCarga: 0
+          selectedCargaId: 'CAR-1003'
         };
       }
 
@@ -682,6 +690,9 @@
         if (n === null || n === undefined || isNaN(n)) return '0';
         return Number(n).toLocaleString('es-CO', { minimumFractionDigits: dec, maximumFractionDigits: dec });
       };
+
+      // Kilos y gramos: sin decimales si son enteros y con dos si no (500 kg, 485,50 kg)
+      const fmtCantidad = (n) => fmtNum(n, Number.isInteger(Number(n)) ? 0 : 2);
 
       function isValidCedula(val) {
         return /^\d{1,10}$/.test(String(val || '').trim());
@@ -755,6 +766,31 @@
         return delDia.length > 0 ? delDia[0] : null;
       }
 
+      // 3.9: la jornada del precio base vigente empieza cuando la Jefa lo fija con la base del día.
+      // Para el aviso y para el ajuste solo cuentan los precios de hoy registrados después de esa fijación.
+      function getUltimoPrecioTrilladoraJornada() {
+        const desde = state.precioBaseVigente.timestampFijacion || 0;
+        const jornada = state.preciosTrilladoraJornada
+          .filter(p => p.fecha === getTodayISO() && (p.timestamp || 0) > desde)
+          .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0) || (b.hora || '').localeCompare(a.hora || ''));
+        return jornada.length > 0 ? jornada[0] : null;
+      }
+
+      // HU01 Esc. 3 y HU02: el precio base se fija una sola vez con la base del último cierre.
+      // Antes del cierre siguiente solo se cambia con «Ajustar el precio de compra».
+      function getUltimaBaseDia() {
+        const ordenadas = state.basesDia.slice().sort((a, b) =>
+          String(a.fechaCierre).localeCompare(String(b.fechaCierre)) || String(a.hora || '').localeCompare(String(b.hora || '')));
+        return ordenadas.length > 0 ? ordenadas[ordenadas.length - 1] : null;
+      }
+
+      function baseYaFijada(baseId) {
+        return state.precioBaseVigente.baseDiaId === baseId || state.historialPreciosBase.some(h => h.baseDiaId === baseId);
+      }
+
+      // HU14 Esc. 3 y 3.9: el transporte se escribe en cada consulta; no se guarda ni pasa a otra carga
+      let transporteConsulta = { cargaId: null, valor: 0 };
+
       // HU14: Expected profit calculation (Jefa only)
       function calcularUtilidadEsperada(carga, transportePorCarga = 0) {
         if (!carga || !carga.muestra) return null;
@@ -785,6 +821,17 @@
           utilidadPorCarga,
           esPerdida: utilidadTotal < 0
         };
+      }
+
+      // HU20: semana actual de lunes a domingo (fechas AAAA-MM-DD); la Jefa puede escoger otras fechas
+      let rangoResumen = null;
+      function getSemanaActual() {
+        const d = new Date();
+        const dia = (d.getDay() + 6) % 7; // lunes = 0
+        const lunes = new Date(d.getFullYear(), d.getMonth(), d.getDate() - dia);
+        const domingo = new Date(lunes.getFullYear(), lunes.getMonth(), lunes.getDate() + 6);
+        const iso = (x) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+        return { desde: iso(lunes), hasta: iso(domingo) };
       }
 
       // RN017 & HU20: Weekly average price & excelso-weighted factor
@@ -946,6 +993,7 @@
         navEl.querySelectorAll('[data-tab]').forEach(btn => {
           btn.addEventListener('click', () => {
             state.activeTab = btn.dataset.tab;
+            transporteConsulta = { cargaId: null, valor: 0 }; // al salir de la carga termina la consulta de la utilidad
             saveState();
             closeMobileSidebar();
             renderShell();
@@ -974,9 +1022,9 @@
           alertBar.classList.add('hidden');
           return;
         }
-        const today = getTodayISO();
-        const ultimo = getUltimoPrecioTrilladoraDia(today);
-        if (!ultimo) {
+        // 3.9: el aviso sale con el último precio registrado y dura hasta que la Jefa cambia el precio base
+        const ultimo = getUltimoPrecioTrilladoraJornada();
+        if (!ultimo || (ultimo.timestamp || 0) <= (state.precioBaseVigente.timestamp || 0)) {
           alertBar.classList.add('hidden');
           return;
         }
@@ -1121,12 +1169,12 @@
         }
 
         const pv = state.precioBaseVigente;
-        const m = state.mercado;
-        const diffBolsa = Number((m.bolsaNY - m.bolsaNYAnterior).toFixed(2));
-        const diffDolar = Math.round(m.dolarTRM - m.dolarTRMAnterior);
         const today = getTodayISO();
-        const ultimoTrill = getUltimoPrecioTrilladoraDia(today);
+        // HU05 Esc. 1: último precio de la trilladora de la jornada menos el margen; sin precios, el precio base vigente (3.9)
+        const ultimoTrill = getUltimoPrecioTrilladoraJornada();
         const refTrill = getReferenciaTrilladoraActual();
+        const ultimaBase = getUltimaBaseDia();
+        const preciosTrillHoy = state.preciosTrilladoraJornada.filter(t => t.fecha === today);
         const propuestoAjuste = ultimoTrill
           ? Math.max(1000, ultimoTrill.valorCarga - pv.margen)
           : pv.valorCarga;
@@ -1200,9 +1248,9 @@
                 <form id="form-fijar-precio" class="space-y-3.5" novalidate>
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label for="fijar-base-select" class="block text-xs font-semibold text-espresso-900 mb-1">Base del día registrada</label>
+                      <label for="fijar-base-select" class="block text-xs font-semibold text-espresso-900 mb-1">Base del día del último cierre</label>
                       <select id="fijar-base-select" class="w-full px-3 py-2 rounded-xl border border-parchment-300 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-cafetal-600">
-                        ${state.basesDia.slice().reverse().map(b => `<option value="${b.id}">${b.fechaCierre} · ${escapeHtml(b.trilladora)} (${fmtCOP(b.valorCarga)})</option>`).join('')}
+                        ${ultimaBase ? `<option value="${ultimaBase.id}">${ultimaBase.fechaCierre} · ${escapeHtml(ultimaBase.trilladora)} (${fmtCOP(ultimaBase.valorCarga)})</option>` : ''}
                       </select>
                       <p id="fijar-base-info" class="mt-1 text-[11px] text-stone-500"></p>
                     </div>
@@ -1253,11 +1301,11 @@
                   </button>
                 </form>
 
-                ${state.preciosTrilladoraJornada.length > 0 ? `
+                ${preciosTrillHoy.length > 0 ? `
                   <div class="mt-4 pt-4 border-t border-parchment-200">
-                    <p class="text-xs font-semibold text-stone-600 mb-2">Registros de trilladora en jornada:</p>
+                    <p class="text-xs font-semibold text-stone-600 mb-2">Registros de trilladora de hoy:</p>
                     <div class="space-y-1.5 max-h-36 overflow-y-auto">
-                      ${state.preciosTrilladoraJornada.slice().reverse().map(t => `
+                      ${preciosTrillHoy.slice().reverse().map(t => `
                         <div class="flex items-center justify-between text-xs bg-parchment-50 rounded-lg px-3 py-2 border border-parchment-200">
                           <div>
                             <span class="font-semibold text-espresso-900">${escapeHtml(t.trilladora)}</span>
@@ -1343,10 +1391,14 @@
         function updateFijarPreview() {
           const b = state.basesDia.find(x => x.id === baseSelect.value);
           const info = document.getElementById('fijar-base-info');
-          if (info) info.textContent = b ? `Registrada a las ${b.hora} por ${b.usuario}` : '';
+          if (info) info.textContent = b ? `Registrada a las ${b.hora} por ${b.usuario}` : 'Primero registre la base del día.';
+          const out = document.getElementById('preview-fijar-val');
+          if (b && baseYaFijada(b.id)) {
+            out.textContent = 'El precio base de este cierre ya está vigente. Para cambiarlo antes del cierre siguiente, use «Ajustar el precio de compra».';
+            return;
+          }
           // Misma validación que el botón: solo números (con o sin puntos de miles)
           const marg = leerPesos(margenInput.value);
-          const out = document.getElementById('preview-fijar-val');
           if (!b || isNaN(marg) || marg <= 0 || marg >= b.valorCarga) {
             out.textContent = 'El margen es obligatorio y debe ser un número mayor que $0 y menor que la base del día';
             return;
@@ -1372,14 +1424,13 @@
           if (!trill) faltantes.push('Trilladora');
           if (!rawVal) faltantes.push('Valor de la base');
 
-          if (faltantes.length > 0) {
-            errEl.textContent = `Completa los campos obligatorios: ${faltantes.join(', ')}.`;
-            errEl.classList.remove('hidden');
-            return;
-          }
-          const valorBase = leerPesos(rawVal);
-          if (isNaN(valorBase) || valorBase <= 0) {
-            errEl.textContent = 'El valor de la base debe ser un número mayor que $0 (sin letras ni signos negativos).';
+          // HU01 Esc. 2: señala a la vez los campos que faltan y los que hay que corregir
+          const valorBase = rawVal ? leerPesos(rawVal) : NaN;
+          const mensajes = [];
+          if (faltantes.length > 0) mensajes.push(`Completa los campos obligatorios: ${faltantes.join(', ')}.`);
+          if (rawVal && (isNaN(valorBase) || valorBase <= 0)) mensajes.push('El valor de la base debe ser un número mayor que $0 (sin letras ni signos negativos).');
+          if (mensajes.length > 0) {
+            errEl.innerHTML = mensajes.map(x => `<p>${escapeHtml(x)}</p>`).join('');
             errEl.classList.remove('hidden');
             return;
           }
@@ -1431,6 +1482,20 @@
             errEl.classList.remove('hidden');
             return;
           }
+          // HU01 Esc. 3: antes del cierre siguiente, el precio base solo se cambia con «Ajustar el precio de compra»
+          if (baseYaFijada(b.id)) {
+            errEl.innerHTML = `
+              <p class="font-semibold">El precio base del cierre del ${escapeHtml(b.fechaCierre)} ya está vigente en las dos sedes.</p>
+              <p class="mt-1">Para cambiarlo antes del cierre siguiente, use «Ajustar el precio de compra».</p>
+              <button type="button" id="btn-fijar-goto-ajuste" class="mt-2 px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold cursor-pointer">Abrir «Ajustar el precio de compra»</button>
+            `;
+            errEl.classList.remove('hidden');
+            document.getElementById('btn-fijar-goto-ajuste').addEventListener('click', () => {
+              document.getElementById('card-ajustar-precio').scrollIntoView({ behavior: 'smooth', block: 'center' });
+              document.getElementById('ajuste-valor').focus();
+            });
+            return;
+          }
           const margen = leerPesos(rawMargen);
           if (isNaN(margen) || margen <= 0 || margen >= b.valorCarga) {
             errEl.textContent = `El margen es obligatorio y debe ser un número mayor que $0 y menor que la base del día (${fmtCOP(b.valorCarga)}).`;
@@ -1459,6 +1524,9 @@
             motivo: `Base ${fmtCOP(b.valorCarga)} − margen ${fmtCOP(margen)}`,
             precioTrilladoraReferenciaAjuste: null
           };
+          // Marca de tiempo del cambio y del inicio de la jornada de este precio base (3.9)
+          state.precioBaseVigente.timestamp = Date.now();
+          state.precioBaseVigente.timestampFijacion = state.precioBaseVigente.timestamp;
           state.historialPreciosBase.push({ ...state.precioBaseVigente });
           saveState();
           const pbv = state.precioBaseVigente;
@@ -1538,7 +1606,7 @@
           }
 
           const valorKilo = Math.round(valorCarga / 125);
-          const ultimo = getUltimoPrecioTrilladoraDia(getTodayISO());
+          const ultimo = getUltimoPrecioTrilladoraJornada();
           const now = getNowTime();
 
           state.precioBaseVigente = {
@@ -1550,8 +1618,9 @@
             valorKilo,
             usuario: getCurrentUser().nombre,
             tipo: 'Ajuste en jornada',
-            motivo: motivo || 'Ajuste por movimiento de bolsa / competencia',
-            precioTrilladoraReferenciaAjuste: ultimo ? ultimo.valorCarga : state.precioBaseVigente.precioTrilladoraReferenciaAjuste
+            motivo, // 3.9: el motivo se guarda solo si la Jefa lo escribe
+            precioTrilladoraReferenciaAjuste: ultimo ? ultimo.valorCarga : state.precioBaseVigente.precioTrilladoraReferenciaAjuste,
+            timestamp: Date.now()
           };
           state.historialPreciosBase.push({ ...state.precioBaseVigente });
           saveState();
@@ -1658,7 +1727,7 @@
                         </div>
                         <div class="flex items-center justify-between text-[11px] text-stone-500 mt-1 tabular-nums">
                           <span>CC ${c.cedula} · ${c.sede}</span>
-                          <span class="font-semibold text-espresso-800">${fmtNum(c.kilosBascula, 0)} kg ${c.muestra ? `· F ${fmtNum(c.muestra.factorExacto, 2)}` : '· Sin muestra'}</span>
+                          <span class="font-semibold text-espresso-800">${fmtCantidad(c.kilosBascula)} kg ${c.muestra ? `· F ${fmtNum(c.muestra.factorExacto, 2)}` : '· Sin muestra'}</span>
                         </div>
                       </button>
                     `).join('')}
@@ -1735,7 +1804,8 @@
           if (!sede) errors.push('Falta la sede.');
           if (!ced) errors.push('Falta la cédula del agricultor.');
           else if (!isValidCedula(ced)) errors.push('La cédula se escribe solo con números y tiene máximo 10 dígitos.');
-          if (!kilosRaw || isNaN(Number(kilosRaw)) || Number(kilosRaw) <= 0) errors.push('Los kilos de báscula deben ser mayores que 0.');
+          if (!kilosRaw) errors.push('Faltan los kilos de báscula.');
+          else if (isNaN(Number(kilosRaw)) || Number(kilosRaw) <= 0) errors.push('Los kilos de báscula deben ser mayores que 0.');
 
           let farmer = state.agricultores.find(a => a.cedula === ced);
           if (isValidCedula(ced) && !farmer) {
@@ -1791,6 +1861,7 @@
         container.querySelectorAll('[data-select-carga]').forEach(btn => {
           btn.addEventListener('click', () => {
             state.selectedCargaId = btn.dataset.selectCarga;
+            transporteConsulta = { cargaId: null, valor: 0 }; // otra consulta: el transporte se vuelve a escribir
             saveState();
             renderShell();
           });
@@ -1939,13 +2010,28 @@
         if (!farmer) return;
         const nCargas = state.cargas.filter(c => c.cedula === cedula).length;
         const nPas = state.pasillas.filter(p => p.cedula === cedula).length;
+        // 3.9: las compras, las cotizaciones no aceptadas y la pasilla quedan registradas; no se borran
+        const nRegistradas = state.cargas.filter(c => c.cedula === cedula && (c.estado === 'Comprada' || c.estado === 'No aceptada')).length;
+        if (nRegistradas > 0 || nPas > 0) {
+          openModal(`
+            <div class="p-6">
+              <h3 class="text-base font-bold text-espresso-950">No se puede eliminar al agricultor</h3>
+              <p class="text-xs text-stone-600 mt-2"><strong>${escapeHtml(farmer.nombre)}</strong> (CC ${farmer.cedula}) tiene ${nRegistradas} compra(s) o cotización(es) no aceptada(s) y ${nPas} registro(s) de pasilla. Esos registros no se pueden borrar. Si la cédula o el nombre están mal escritos, use «Editar».</p>
+              <div class="flex justify-end mt-5">
+                <button type="button" id="df-cancel" class="px-4 py-2 rounded-xl border border-parchment-300 text-xs font-semibold cursor-pointer">Volver</button>
+              </div>
+            </div>
+          `);
+          document.getElementById('df-cancel').addEventListener('click', () => openManageFarmersModal());
+          return;
+        }
         openModal(`
           <div class="p-6">
             <h3 class="text-base font-bold text-red-700">Eliminar Agricultor</h3>
             <p class="text-xs text-stone-600 mt-2">¿Deseas eliminar a <strong>${escapeHtml(farmer.nombre)}</strong> (CC ${farmer.cedula}) del sistema?</p>
-            ${(nCargas > 0 || nPas > 0) ? `
+            ${nCargas > 0 ? `
               <p class="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3 mt-3">
-                También se eliminarán sus <strong>${nCargas} carga(s)/cotización(es)</strong> y <strong>${nPas} registro(s) de pasilla</strong> asociados para mantener limpia la base de datos.
+                También se eliminarán sus <strong>${nCargas} carga(s) en proceso</strong>, que todavía no tienen compra.
               </p>
             ` : ''}
             <div class="flex justify-end gap-2 mt-5">
@@ -1977,7 +2063,8 @@
       function renderCargaWorkspaceHTML(carga) {
         const isLocked = carga.estado === 'Comprada' || carga.estado === 'No aceptada';
         const suggestedWeight = carga.muestra ? carga.muestra.pesoMuestra : sugerirPesoMuestra(carga.kilosBascula);
-        const utilidad = isJefa() && carga.muestra ? calcularUtilidadEsperada(carga, state.transporteConsultaCarga) : null;
+        const transporteCarga = transporteConsulta.cargaId === carga.id ? transporteConsulta.valor : 0;
+        const utilidad = isJefa() && carga.muestra ? calcularUtilidadEsperada(carga, transporteCarga) : null;
 
         return `
           <!-- Selected Load Header + Kilos Correction (HU12 Esc. 2) -->
@@ -1994,7 +2081,7 @@
               <div class="flex items-center gap-2">
                 ${!isLocked ? `
                   <button type="button" id="btn-corregir-kilos" class="px-3 py-1.5 rounded-xl border border-parchment-300 hover:bg-parchment-100 text-xs font-semibold text-espresso-900 cursor-pointer flex items-center gap-1.5">
-                    <i data-lucide="edit-3" class="w-3.5 h-3.5"></i> Corregir kilos (${fmtNum(carga.kilosBascula, 0)} kg)
+                    <i data-lucide="edit-3" class="w-3.5 h-3.5"></i> Corregir kilos (${fmtCantidad(carga.kilosBascula)} kg)
                   </button>
                   ${esModoSprint1() ? '' : `
                   <button type="button" id="btn-eliminar-carga" class="px-3 py-1.5 rounded-xl border border-red-200 text-red-700 hover:bg-red-50 text-xs font-semibold cursor-pointer flex items-center gap-1.5" title="Eliminar esta cotización">
@@ -2013,7 +2100,7 @@
             <form id="form-muestra" class="mt-4 space-y-4" novalidate>
               <div class="flex items-center justify-between">
                 <h4 class="text-sm font-bold text-espresso-950">${esModoSprint1() ? 'Paso 2 · Conversión de Muestra a Factor' : 'Paso 2 · Análisis de Muestra y Humedad'}</h4>
-                <span class="text-[11px] text-stone-500">Sugerido por peso (${fmtNum(carga.kilosBascula, 0)} kg): <strong>${sugerirPesoMuestra(carga.kilosBascula)} g</strong></span>
+                <span class="text-[11px] text-stone-500">Sugerido por peso (${fmtCantidad(carga.kilosBascula)} kg): <strong>${sugerirPesoMuestra(carga.kilosBascula)} g</strong></span>
               </div>
 
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -2031,7 +2118,7 @@
                 </div>
                 <div class="${esModoSprint1() ? 'hidden' : ''}">
                   <label for="muestra-humedad" class="block text-xs font-semibold text-espresso-900 mb-1">Humedad (%) * <span class="font-normal text-stone-400">Normal ≤ 12%</span></label>
-                  <input id="muestra-humedad" type="number" step="0.1" ${isLocked ? 'disabled' : ''} value="${esModoSprint1() ? '' : (carga.muestra && carga.muestra.humedad !== null && carga.muestra.humedad !== undefined ? carga.muestra.humedad : '12')}" placeholder="12.0" class="w-full px-3 py-2 rounded-xl border border-parchment-300 text-sm tabular-nums disabled:bg-parchment-100 focus:outline-none focus:ring-2 focus:ring-cafetal-600" />
+                  <input id="muestra-humedad" type="number" step="0.1" ${isLocked ? 'disabled' : ''} value="${esModoSprint1() ? '' : (carga.muestra && carga.muestra.humedad !== null && carga.muestra.humedad !== undefined ? carga.muestra.humedad : '')}" placeholder="12.0" class="w-full px-3 py-2 rounded-xl border border-parchment-300 text-sm tabular-nums disabled:bg-parchment-100 focus:outline-none focus:ring-2 focus:ring-cafetal-600" />
                 </div>
               </div>
 
@@ -2075,8 +2162,8 @@
               <div class="bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-900 flex items-start gap-2.5">
                 <i data-lucide="info" class="w-4 h-4 text-amber-600 shrink-0 mt-0.5"></i>
                 <div>
-                  <p class="font-bold">Falta completar el análisis de la muestra</p>
-                  <p class="mt-0.5">El pago total, el valor unitario y los kilos de excelso no se muestran todavía porque falta el factor de rendimiento de la muestra.</p>
+                  <p class="font-bold">Falta el valor unitario</p>
+                  <p class="mt-0.5">El valor unitario se obtiene al terminar el análisis de la muestra; por eso todavía no se muestra el pago total. Los kilos de excelso tampoco se calculan, porque falta el factor de la muestra.</p>
                 </div>
               </div>
             ` : `
@@ -2096,7 +2183,7 @@
                 </div>
                 <div class="p-3 rounded-xl bg-parchment-50 border border-parchment-200">
                   <p class="text-[11px] text-stone-500 font-medium">Kilos a pagar</p>
-                  <p class="text-lg font-extrabold text-espresso-950 tabular-nums mt-0.5">${fmtNum(carga.kilosPagar, carga.descuentoHumedadKg > 0 ? 2 : 0)} kg</p>
+                  <p class="text-lg font-extrabold text-espresso-950 tabular-nums mt-0.5">${fmtCantidad(carga.kilosPagar)} kg</p>
                   <p class="text-[11px] ${carga.descuentoHumedadKg > 0 ? 'text-cosecha-600 font-semibold' : 'text-stone-500'}">
                     ${carga.descuentoHumedadKg > 0 ? `Desc. humedad: −${fmtNum(carga.descuentoHumedadKg, 2)} kg` : (esModoSprint1() || carga.muestra.humedad === null || carga.muestra.humedad === undefined ? 'Sin descuento por humedad' : `Humedad ${fmtNum(carga.muestra.humedad, 1)}% (sin desc.)`)}
                   </p>
@@ -2121,7 +2208,7 @@
                 <div class="sm:text-right border-t sm:border-t-0 sm:border-l border-white/15 pt-3 sm:pt-0 sm:pl-4">
                   <p class="text-xs text-parchment-300">Pago Total al Agricultor</p>
                   <p class="text-2xl sm:text-3xl font-extrabold text-cafetal-100 tabular-nums mt-1">${fmtCOP(carga.pagoTotal)}</p>
-                  <p class="text-[11px] text-parchment-300/80 mt-0.5">${fmtCOP(carga.valorUnitarioPagado)} × ${fmtNum(carga.kilosPagar, carga.descuentoHumedadKg > 0 ? 2 : 0)} kg</p>
+                  <p class="text-[11px] text-parchment-300/80 mt-0.5">${fmtCOP(carga.valorUnitarioPagado)} × ${fmtCantidad(carga.kilosPagar)} kg</p>
                 </div>
               </div>
 
@@ -2135,7 +2222,7 @@
                     </div>
                     <div class="flex items-center gap-2">
                       <label for="input-transporte-carga" class="text-[11px] font-semibold text-stone-700">Transporte / carga:</label>
-                      <input id="input-transporte-carga" type="number" min="0" step="1000" value="${state.transporteConsultaCarga}" class="w-28 px-2.5 py-1 rounded-lg border border-parchment-300 bg-white text-xs font-semibold tabular-nums" />
+                      <input id="input-transporte-carga" type="text" inputmode="numeric" placeholder="Ej. 10000" value="${transporteCarga > 0 ? transporteCarga : ''}" class="w-28 px-2.5 py-1 rounded-lg border border-parchment-300 bg-white text-xs font-semibold tabular-nums" />
                     </div>
                   </div>
                   <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
@@ -2147,7 +2234,7 @@
                     <div class="bg-white/80 rounded-xl p-2.5 border border-black/5">
                       <p class="text-stone-500">Costo transporte (${fmtNum(utilidad.numCargas, 2)} cargas)</p>
                       <p class="text-sm font-bold text-espresso-950 tabular-nums mt-0.5">${fmtCOP(utilidad.costoTransporte)}</p>
-                      <p class="text-[10px] text-stone-500">${fmtCOP(state.transporteConsultaCarga)} por carga de 125 kg</p>
+                      <p class="text-[10px] text-stone-500">${fmtCOP(transporteCarga)} por carga de 125 kg</p>
                     </div>
                     <div class="bg-white rounded-xl p-2.5 border ${utilidad.esPerdida ? 'border-red-300' : 'border-cafetal-200'}">
                       <p class="text-stone-500">Utilidad esperada neta</p>
@@ -2203,7 +2290,7 @@
             openModal(`
               <div class="p-6">
                 <h3 class="text-base font-bold text-red-700">Eliminar Cotización / Carga</h3>
-                <p class="text-xs text-stone-600 mt-2">¿Seguro que deseas eliminar la carga <strong>${carga.id}</strong> de <strong>${escapeHtml(carga.nombreAgricultor)}</strong> (${fmtNum(carga.kilosBascula, 0)} kg)? Esta acción también la borrará de Supabase.</p>
+                <p class="text-xs text-stone-600 mt-2">¿Seguro que deseas eliminar la carga <strong>${carga.id}</strong> de <strong>${escapeHtml(carga.nombreAgricultor)}</strong> (${fmtCantidad(carga.kilosBascula)} kg)? Esta acción también la borrará de Supabase.</p>
                 <div class="flex justify-end gap-2 mt-5">
                   <button type="button" id="dc-cancel" class="px-4 py-2 rounded-xl border border-parchment-300 text-xs font-semibold cursor-pointer">Cancelar</button>
                   <button type="button" id="dc-confirm" class="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer">Sí, eliminar</button>
@@ -2338,8 +2425,12 @@
         const transpInput = document.getElementById('input-transporte-carga');
         if (transpInput) {
           transpInput.addEventListener('change', () => {
-            state.transporteConsultaCarga = Math.max(0, Number(transpInput.value) || 0);
-            saveState();
+            const t = transpInput.value.trim() === '' ? 0 : leerPesos(transpInput.value);
+            if (isNaN(t) || t < 0) {
+              showToast('El transporte por carga se escribe en pesos, solo con números.', 'error');
+              return;
+            }
+            transporteConsulta = { cargaId: carga.id, valor: t };
             renderShell();
           });
         }
@@ -2420,7 +2511,7 @@
               <div><span class="text-stone-500">Agricultor:</span><p class="font-bold text-espresso-950">${escapeHtml(carga.nombreAgricultor)}</p></div>
               <div><span class="text-stone-500">Cédula:</span><p class="font-bold text-espresso-950 tabular-nums">${carga.cedula}</p></div>
               <div><span class="text-stone-500">Precio base aplicado:</span><p class="font-semibold tabular-nums">${fmtCOP(carga.precioBaseCargaCongelado)} / carga (${fmtCOP(carga.precioBaseKiloCongelado)}/kg)</p></div>
-              <div><span class="text-stone-500">Muestra analizada:</span><p class="font-semibold tabular-nums">${carga.muestra.pesoMuestra} g · Almendra limpia: ${carga.muestra.gramosAlmendraLimpia} g</p></div>
+              <div><span class="text-stone-500">Muestra analizada:</span><p class="font-semibold tabular-nums">${carga.muestra.pesoMuestra} g · Almendra limpia: ${fmtCantidad(carga.muestra.gramosAlmendraLimpia)} g</p></div>
             </div>
 
             <table class="w-full text-xs">
@@ -2598,7 +2689,7 @@
                         <p class="font-semibold text-espresso-950">${escapeHtml(c.nombreAgricultor)}</p>
                         <p class="text-[11px] text-stone-500">CC ${c.cedula}</p>
                       </td>
-                      <td class="py-3 pr-3 text-right font-semibold">${fmtNum(c.kilosPagar, c.descuentoHumedadKg > 0 ? 2 : 0)} kg</td>
+                      <td class="py-3 pr-3 text-right font-semibold">${fmtCantidad(c.kilosPagar)} kg</td>
                       <td class="py-3 pr-3 text-right">
                         ${c.muestra ? `<span class="font-bold text-espresso-950">${fmtNum(c.muestra.factorExacto, 2)}</span> <span class="text-[10px] text-stone-400">(${c.muestra.factorAproximado})</span>` : '—'}
                       </td>
@@ -2817,8 +2908,10 @@
           if (!fecha) errs.push('Falta la fecha.');
           if (!ced) errs.push('Falta la cédula.');
           else if (!isValidCedula(ced)) errs.push('La cédula se escribe solo con números y tiene máximo 10 dígitos.');
-          if (!k || k <= 0) errs.push('Los kilos de pasilla deben ser mayores que 0.');
-          if (!v || v <= 0) errs.push('El valor unitario de la pasilla debe ser mayor que $0.');
+          if (!pasKilos.value.trim()) errs.push('Faltan los kilos de pasilla.');
+          else if (!(k > 0)) errs.push('Los kilos de pasilla deben ser mayores que 0.');
+          if (!pasValor.value.trim()) errs.push('Falta el valor unitario de la pasilla.');
+          else if (isNaN(v) || v <= 0) errs.push('El valor unitario de la pasilla debe ser un número mayor que $0 (sin letras ni signos negativos).');
 
           let farmer = state.agricultores.find(a => a.cedula === ced);
           if (isValidCedula(ced) && !farmer) {
@@ -2930,7 +3023,7 @@
                         ${comprasFarmer.length === 0 ? `<tr><td colspan="6" class="py-6 text-center text-stone-500">Sin análisis de muestras registrados aún.</td></tr>` : comprasFarmer.slice().reverse().map(c => `
                           <tr>
                             <td class="py-2.5 pr-3">${c.fecha} · ${c.sede}</td>
-                            <td class="py-2.5 pr-3 text-right font-semibold">${fmtNum(c.kilosPagar, 0)} kg</td>
+                            <td class="py-2.5 pr-3 text-right font-semibold">${fmtCantidad(c.kilosPagar)} kg</td>
                             <td class="py-2.5 pr-3 text-right font-bold text-espresso-950">${fmtNum(c.muestra.factorExacto, 2)}</td>
                             <td class="py-2.5 pr-3 text-right ${c.muestra.humedad > 12 ? 'text-cosecha-600 font-bold' : ''}">${c.muestra.humedad === null || c.muestra.humedad === undefined ? '—' : `${fmtNum(c.muestra.humedad, 1)}%`}</td>
                             <td class="py-2.5 pr-3 text-right text-stone-600">${c.muestra.gramosPasilla ?? 0}g / ${c.muestra.gramosBroca ?? 0}g</td>
@@ -3021,7 +3114,9 @@
         }
 
         const sedeFiltro = state.resumenSedeFiltro || 'Ambas';
-        const compras = state.cargas.filter(c => c.estado === 'Comprada' && (sedeFiltro === 'Ambas' || c.sede === sedeFiltro));
+        // HU20 y RN017: el promedio y el factor son de las compras de la semana
+        const rango = rangoResumen || getSemanaActual();
+        const compras = state.cargas.filter(c => c.estado === 'Comprada' && (sedeFiltro === 'Ambas' || c.sede === sedeFiltro) && c.fecha >= rango.desde && c.fecha <= rango.hasta);
         const res = calcularResumenCompras(compras);
 
         container.innerHTML = `
@@ -3036,7 +3131,13 @@
                   </button>
                 `).join('')}
               </div>
-              <span class="text-xs text-stone-500">${res.count} compra(s) confirmada(s)</span>
+              <div class="flex flex-wrap items-center gap-2 text-xs">
+                <label for="resumen-desde" class="font-bold text-espresso-900">Semana del</label>
+                <input id="resumen-desde" type="date" value="${rango.desde}" class="px-2.5 py-1.5 rounded-xl border border-parchment-300 bg-white" />
+                <label for="resumen-hasta" class="font-bold text-espresso-900">al</label>
+                <input id="resumen-hasta" type="date" value="${rango.hasta}" class="px-2.5 py-1.5 rounded-xl border border-parchment-300 bg-white" />
+                <span class="text-stone-500">${res.count} compra(s) confirmada(s)</span>
+              </div>
             </div>
 
             <!-- KPI Cards (RN017 & RN015) -->
@@ -3093,6 +3194,19 @@
         container.querySelectorAll('[data-resumen-sede]').forEach(btn => {
           btn.addEventListener('click', () => {
             state.resumenSedeFiltro = btn.dataset.resumenSede;
+            renderActiveView();
+            refreshIcons();
+          });
+        });
+        ['resumen-desde', 'resumen-hasta'].forEach(id => {
+          document.getElementById(id).addEventListener('change', () => {
+            const desde = document.getElementById('resumen-desde').value;
+            const hasta = document.getElementById('resumen-hasta').value;
+            if (!desde || !hasta || desde > hasta) {
+              showToast('Escoja el día de inicio y el de fin de la semana; el de inicio no puede ser posterior.', 'error');
+              return;
+            }
+            rangoResumen = { desde, hasta };
             renderActiveView();
             refreshIcons();
           });
